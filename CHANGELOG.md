@@ -14,3 +14,11 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 - Server-side event tests for room behavior and broadcasts
 - Repository docs describing commit, label, and versioning strategy
 
+## [0.2.0] - 2026-03-31
+
+### Added
+
+- Persistent room history API for loading recent messages by room
+- Message store abstraction with in-memory fallback and optional MongoDB support
+- Client-side room history hydration before live socket updates
+- Server tests covering room history retrieval and persistence flow
