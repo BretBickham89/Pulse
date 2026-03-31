@@ -16,12 +16,13 @@ function createMessage(payload) {
 }
 
 function createPulseServer(httpServer, options = {}) {
+  const { messageStore, ...serverOptions } = options;
   const io = new Server(httpServer, {
     cors: {
       origin: "*",
       methods: ["GET", "POST"],
     },
-    ...options,
+    ...serverOptions,
   });
 
   const roomRegistry = new Map();
@@ -74,8 +75,9 @@ function createPulseServer(httpServer, options = {}) {
       });
     });
 
-    socket.on("message", (payload) => {
+    socket.on("message", async (payload) => {
       const message = createMessage(payload);
+      await messageStore?.saveMessage(message);
       socket.to(payload.roomId).emit("message", message);
       socket.emit("message", message);
     });
@@ -111,4 +113,3 @@ function createPulseServer(httpServer, options = {}) {
 module.exports = {
   createPulseServer,
 };
-
