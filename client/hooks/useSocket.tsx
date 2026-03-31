@@ -38,6 +38,7 @@ interface TypingPayload extends JoinRoomPayload {
 
 interface UseSocketState {
   isConnected: boolean;
+  isLoadingHistory: boolean;
   messages: ChatMessage[];
   onlineUsers: RoomUser[];
   typingUsers: TypingState[];
@@ -52,11 +53,13 @@ export interface UseSocketResult extends UseSocketState {
   leaveRoom: (payload: JoinRoomPayload) => void;
   setTyping: (payload: TypingPayload) => void;
   clearMessages: () => void;
+  loadRoomHistory: (roomId: string, limit?: number) => Promise<void>;
 }
 
 export function useSocket(serverUrl?: string): UseSocketResult {
   const [state, setState] = useState<UseSocketState>({
     isConnected: false,
+    isLoadingHistory: false,
     messages: [],
     onlineUsers: [],
     typingUsers: [],
@@ -130,8 +133,31 @@ export function useSocket(serverUrl?: string): UseSocketResult {
       clearMessages: () => {
         setState((current) => ({ ...current, messages: [] }));
       },
+      loadRoomHistory: async (roomId: string, limit = 30) => {
+        const baseUrl = serverUrl ?? window.location.origin;
+
+        setState((current) => ({ ...current, isLoadingHistory: true }));
+
+        try {
+          const response = await fetch(
+            `${baseUrl}/api/rooms/${encodeURIComponent(roomId)}/messages?limit=${limit}`,
+          );
+          const data = (await response.json()) as { messages: ChatMessage[] };
+
+          setState((current) => ({
+            ...current,
+            isLoadingHistory: false,
+            messages: data.messages,
+          }));
+        } catch (_error) {
+          setState((current) => ({
+            ...current,
+            isLoadingHistory: false,
+          }));
+        }
+      },
     }),
-    [],
+    [serverUrl],
   );
 
   return {
