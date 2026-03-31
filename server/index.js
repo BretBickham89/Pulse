@@ -1,23 +1,31 @@
 const http = require("http");
-const express = require("express");
+const { createApp } = require("./createApp");
+const { createMessageStore } = require("./messageStore");
 const { createPulseServer } = require("./socketServer");
 
-const app = express();
-app.use(express.json());
-
-app.get("/health", (_req, res) => {
-  res.status(200).json({ status: "ok", service: "pulse-server" });
+const messageStore = createMessageStore({
+  connectionString: process.env.MONGO_URI,
 });
+const app = createApp({ messageStore });
 
 const server = http.createServer(app);
 
 createPulseServer(server, {
   path: "/socket.io",
+  messageStore,
 });
 
 const PORT = process.env.PORT || 4000;
 
-server.listen(PORT, () => {
-  console.log(`Pulse server listening on port ${PORT}`);
-});
+async function start() {
+  await messageStore.connect();
 
+  server.listen(PORT, () => {
+    console.log(`Pulse server listening on port ${PORT}`);
+  });
+}
+
+start().catch((error) => {
+  console.error("Failed to start Pulse server", error);
+  process.exit(1);
+});

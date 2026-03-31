@@ -20,17 +20,27 @@ function formatTimestamp(timestamp: string): string {
 export function ChatRoom({ roomId, currentUser, serverUrl }: ChatRoomProps) {
   const [draft, setDraft] = useState("");
   const { userId, username } = currentUser;
-  const { isConnected, messages, typingUsers, joinRoom, leaveRoom, sendMessage, setTyping } =
-    useSocket(serverUrl);
+  const {
+    isConnected,
+    isLoadingHistory,
+    messages,
+    typingUsers,
+    joinRoom,
+    leaveRoom,
+    sendMessage,
+    setTyping,
+    loadRoomHistory,
+  } = useSocket(serverUrl);
 
   useEffect(() => {
+    void loadRoomHistory(roomId);
     joinRoom({ roomId, userId, username });
 
     return () => {
       setTyping({ roomId, userId, username, isTyping: false });
       leaveRoom({ roomId, userId, username });
     };
-  }, [joinRoom, leaveRoom, roomId, setTyping, userId, username]);
+  }, [joinRoom, leaveRoom, loadRoomHistory, roomId, setTyping, userId, username]);
 
   const roomMessages = useMemo(
     () => messages.filter((message) => message.roomId === roomId),
@@ -88,7 +98,11 @@ export function ChatRoom({ roomId, currentUser, serverUrl }: ChatRoomProps) {
       </header>
 
       <div className="flex-1 space-y-3 overflow-y-auto px-6 py-5">
-        {roomMessages.length === 0 ? (
+        {isLoadingHistory ? (
+          <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50 px-4 py-6 text-sm text-slate-500">
+            Loading room history...
+          </div>
+        ) : roomMessages.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50 px-4 py-6 text-sm text-slate-500">
             No messages yet. Start the conversation.
           </div>

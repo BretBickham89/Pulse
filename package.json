@@ -1,6 +1,6 @@
 {
   "name": "pulse",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Pulse is a real-time chat and collaboration demo built to showcase full-stack product engineering skills.",
   "scripts": {
@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "express": "^4.21.2",
+    "mongoose": "^8.15.0",
     "socket.io": "^4.8.1"
   },
   "devDependencies": {
@@ -22,9 +23,9 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "socket.io-client": "^4.8.1",
+    "supertest": "^7.1.0",
     "tailwindcss": "^3.4.17",
     "ts-jest": "^29.2.5",
     "typescript": "^5.8.3"
   }
 }
-
