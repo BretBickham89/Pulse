@@ -1,0 +1,602 @@
+// Pulse SMM Panel — data model
+//
+// Money is stored as DECIMAL(14,4) (rates per 1000 routinely need sub-cent precision).
+// All balance mutations go through src/server/wallet/ledger.ts inside a DB transaction.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────── Enums ───────────────────────────────
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum ApiType {
+  SMM // de-facto standard "POST /api/v2 key=&action=" panel API
+  JSON // custom JSON REST API, mapped through Provider.config
+}
+
+enum ProviderHealth {
+  HEALTHY
+  DEGRADED
+  DOWN
+  UNKNOWN
+}
+
+enum ServiceType {
+  DEFAULT
+  CUSTOM_COMMENTS // quantity = number of newline-separated comments supplied by the customer
+}
+
+enum OrderStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  PARTIAL
+  CANCELLED
+}
+
+enum OrderPartStatus {
+  SCHEDULED // waiting for its drip-feed slot
+  QUEUED // job enqueued, not yet accepted by a provider
+  PROCESSING // accepted by provider (has externalOrderId)
+  COMPLETED
+  PARTIAL
+  CANCELLED
+  FAILED // exhausted all providers / retries
+  REVIEW // ambiguous provider response (e.g. timeout on placement) — needs an admin decision
+}
+
+enum OrderSource {
+  WEB
+  API
+  BULK
+  SUBSCRIPTION
+  REFILL
+}
+
+enum RefillStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  REJECTED
+}
+
+enum SubscriptionFrequency {
+  HOURLY
+  DAILY
+  WEEKLY
+  MONTHLY
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  PAUSED
+  CANCELLED
+  COMPLETED
+}
+
+enum TransactionType {
+  DEPOSIT
+  ORDER
+  REFUND
+  BONUS
+  ADJUSTMENT
+}
+
+enum TransactionStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  EXPIRED
+}
+
+enum PaymentMethod {
+  STRIPE
+  PAYPAL
+  CRYPTO
+  BALANCE
+  ADMIN
+  SYSTEM
+}
+
+enum WebhookSource {
+  PROVIDER
+  STRIPE
+  PAYPAL
+  COINBASE
+}
+
+enum TicketStatus {
+  OPEN
+  ANSWERED
+  CUSTOMER_REPLY
+  CLOSED
+}
+
+enum AlertLevel {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum LogActor {
+  SYSTEM
+  USER
+  ADMIN
+  PROVIDER
+}
+
+// ─────────────────────────────── Identity ───────────────────────────────
+
+model User {
+  id              String    @id @default(cuid())
+  email           String    @unique
+  name            String?
+  passwordHash    String
+  role            Role      @default(USER)
+  balance         Decimal   @default(0) @db.Decimal(14, 4)
+  totalSpent      Decimal   @default(0) @db.Decimal(14, 4)
+  isBanned        Boolean   @default(false)
+  bannedReason    String?
+  /// Per-user override of the global daily order limit (null = use setting)
+  dailyOrderLimit Int?
+  lastLoginAt     DateTime?
+  lastLoginIp     String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  apiKeys       ApiKey[]
+  orders        Order[]
+  transactions  Transaction[]
+  subscriptions Subscription[]
+  tickets       Ticket[]
+  ticketReplies TicketMessage[]
+  invoices      Invoice[]
+
+  @@index([role])
+  @@index([createdAt])
+}
+
+model ApiKey {
+  id              String    @id @default(cuid())
+  userId          String
+  name            String
+  /// First characters of the key, shown in UI to identify it (never the full key)
+  prefix          String
+  /// SHA-256 of the full key. Keys are high-entropy so a fast hash is appropriate.
+  keyHash         String    @unique
+  rateLimitPerMin Int       @default(120)
+  requestCount    Int       @default(0)
+  lastUsedAt      DateTime?
+  lastUsedIp      String?
+  revokedAt       DateTime?
+  createdAt       DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ─────────────────────────────── Catalog ───────────────────────────────
+
+model Category {
+  id        String    @id @default(cuid())
+  name      String
+  slug      String    @unique
+  icon      String?
+  platform  String?
+  sortOrder Int       @default(0)
+  isActive  Boolean   @default(true)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  services  Service[]
+
+  @@index([sortOrder])
+}
+
+model Service {
+  id              String      @id @default(cuid())
+  /// Short numeric id exposed to API users (panel convention)
+  publicId        Int         @unique @default(autoincrement())
+  name            String
+  categoryId      String
+  description     String?
+  type            ServiceType @default(DEFAULT)
+  /// Selling price to the customer per 1000 units
+  ratePer1000     Decimal     @db.Decimal(12, 4)
+  minQuantity     Int
+  maxQuantity     Int
+  isActive        Boolean     @default(true)
+  dripfeedEnabled Boolean     @default(false)
+  refillEnabled   Boolean     @default(false)
+  refillDays      Int?
+  cancelEnabled   Boolean     @default(false)
+  /// Link validation profile, see src/lib/link-validators.ts
+  platform        String      @default("generic")
+  averageTime     String?
+  sortOrder       Int         @default(0)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  category      Category          @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  providers     ServiceProvider[]
+  orders        Order[]
+  subscriptions Subscription[]
+
+  @@index([categoryId, isActive])
+  @@index([isActive, sortOrder])
+}
+
+/// Maps a panel service to a concrete provider service. A service may have several
+/// mappings; the router picks the best healthy one and fails over down the list.
+model ServiceProvider {
+  id                String   @id @default(cuid())
+  serviceId         String
+  providerId        String
+  externalServiceId String
+  /// Wholesale cost per 1000 units at this provider
+  costPer1000       Decimal  @db.Decimal(12, 4)
+  minQuantity       Int      @default(1)
+  maxQuantity       Int      @default(1000000)
+  /// Lower = preferred when costs tie
+  priority          Int      @default(0)
+  isActive          Boolean  @default(true)
+  refillSupported   Boolean  @default(false)
+  cancelSupported   Boolean  @default(false)
+  successCount      Int      @default(0)
+  failureCount      Int      @default(0)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  service  Service     @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  provider Provider    @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  parts    OrderPart[]
+
+  @@unique([serviceId, providerId])
+  @@index([providerId])
+}
+
+model Provider {
+  id                     String         @id @default(cuid())
+  name                   String         @unique
+  apiUrl                 String
+  /// AES-256-GCM ciphertext (see src/server/security/crypto.ts)
+  apiKeyEncrypted        String
+  apiType                ApiType        @default(SMM)
+  isActive               Boolean        @default(true)
+  priority               Int            @default(0)
+  health                 ProviderHealth @default(UNKNOWN)
+  failCount              Int            @default(0)
+  successCount           Int            @default(0)
+  lastCheckedAt          DateTime?
+  lastError              String?
+  balance                Decimal?       @db.Decimal(14, 4)
+  currency               String         @default("USD")
+  lowBalanceThreshold    Decimal        @default(50) @db.Decimal(14, 4)
+  /// Max API calls per minute we are allowed to make
+  rateLimitPerMinute     Int            @default(60)
+  /// Minimum spacing between order placements (velocity control)
+  minDelayMs             Int            @default(0)
+  timeoutMs              Int            @default(15000)
+  useProxy               Boolean        @default(false)
+  webhookSecretEncrypted String?
+  /// Optional IP allow-list for inbound provider webhooks
+  webhookIps             String[]       @default([])
+  /// Adapter-specific config (e.g. JSON API endpoint/field mapping)
+  config                 Json?
+  createdAt              DateTime       @default(now())
+  updatedAt              DateTime       @updatedAt
+
+  services ServiceProvider[]
+  parts    OrderPart[]
+  refills  Refill[]
+  webhooks WebhookLog[]
+  logs     ProviderLog[]
+
+  @@index([isActive, priority])
+}
+
+model ProviderLog {
+  id         String   @id @default(cuid())
+  providerId String
+  action     String
+  success    Boolean
+  durationMs Int
+  message    String?
+  createdAt  DateTime @default(now())
+
+  provider Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  @@index([providerId, createdAt])
+}
+
+// ─────────────────────────────── Orders ───────────────────────────────
+
+model Order {
+  id              String      @id @default(cuid())
+  /// Short numeric id exposed to users / API
+  publicId        Int         @unique @default(autoincrement())
+  userId          String
+  serviceId       String
+  link            String
+  quantity        Int
+  /// Amount charged to the customer
+  charge          Decimal     @db.Decimal(14, 4)
+  /// Wholesale cost across all parts (filled as parts are placed)
+  cost            Decimal     @default(0) @db.Decimal(14, 4)
+  refundedAmount  Decimal     @default(0) @db.Decimal(14, 4)
+  status          OrderStatus @default(PENDING)
+  startCount      Int?
+  remains         Int?
+  source          OrderSource @default(WEB)
+  comments        String?
+  dripfeed        Boolean     @default(false)
+  runs            Int?
+  intervalMinutes Int?
+  refillExpiresAt DateTime?
+  idempotencyKey  String?
+  subscriptionId  String?
+  /// When source=REFILL, the order being refilled
+  refillOfId      String?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  completedAt     DateTime?
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  service      Service       @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  subscription Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  parts        OrderPart[]
+  logs         OrderLog[]
+  refills      Refill[]
+  transactions Transaction[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+  @@index([userId, status])
+  @@index([status, updatedAt])
+  @@index([serviceId])
+}
+
+/// A provider-facing unit of work. One order = 1..N parts (splitting / drip-feed).
+model OrderPart {
+  id                String          @id @default(cuid())
+  orderId           String
+  sequence          Int
+  quantity          Int
+  status            OrderPartStatus @default(QUEUED)
+  providerId        String?
+  serviceProviderId String?
+  externalOrderId   String?
+  cost              Decimal         @default(0) @db.Decimal(14, 4)
+  startCount        Int?
+  remains           Int?
+  attempts          Int             @default(0)
+  /// Providers that already failed for this part (skipped on failover)
+  triedProviderIds  String[]        @default([])
+  lastError         String?
+  scheduledAt       DateTime        @default(now())
+  /// Set immediately before calling the provider; if a worker crashes mid-call the part
+  /// is found QUEUED with placingAt set and is routed to REVIEW instead of re-placed.
+  placingAt         DateTime?
+  submittedAt       DateTime?
+  lastSyncedAt      DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  order           Order            @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  provider        Provider?        @relation(fields: [providerId], references: [id], onDelete: SetNull)
+  serviceProvider ServiceProvider? @relation(fields: [serviceProviderId], references: [id], onDelete: SetNull)
+
+  @@unique([orderId, sequence])
+  @@unique([providerId, externalOrderId])
+  @@index([status, scheduledAt])
+  @@index([status, lastSyncedAt])
+  @@index([externalOrderId])
+}
+
+model OrderLog {
+  id        String       @id @default(cuid())
+  orderId   String
+  status    OrderStatus?
+  message   String
+  actor     LogActor     @default(SYSTEM)
+  meta      Json?
+  createdAt DateTime     @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+}
+
+model Refill {
+  id               String       @id @default(cuid())
+  orderId          String
+  providerId       String
+  externalOrderId  String
+  externalRefillId String?
+  status           RefillStatus @default(PENDING)
+  auto             Boolean      @default(false)
+  error            String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  order    Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  provider Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+  @@index([status])
+}
+
+model Subscription {
+  id            String                @id @default(cuid())
+  userId        String
+  serviceId     String
+  link          String
+  quantity      Int
+  frequency     SubscriptionFrequency
+  status        SubscriptionStatus    @default(ACTIVE)
+  /// Stop after this many runs (null = until cancelled)
+  maxRuns       Int?
+  runsCompleted Int                   @default(0)
+  nextRunAt     DateTime
+  lastRunAt     DateTime?
+  lastError     String?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  service Service @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  orders  Order[]
+
+  @@index([status, nextRunAt])
+  @@index([userId])
+}
+
+// ─────────────────────────────── Money ───────────────────────────────
+
+model Transaction {
+  id           String            @id @default(cuid())
+  userId       String
+  type         TransactionType
+  /// Signed: positive = credit to user, negative = debit
+  amount       Decimal           @db.Decimal(14, 4)
+  balanceAfter Decimal?          @db.Decimal(14, 4)
+  method       PaymentMethod
+  status       TransactionStatus @default(PENDING)
+  /// Payment-gateway reference (Stripe session, PayPal order, Coinbase charge)
+  externalId   String?           @unique
+  orderId      String?
+  description  String?
+  metadata     Json?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  user    User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  order   Order?   @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  invoice Invoice?
+
+  @@index([userId, createdAt])
+  @@index([status, method, createdAt])
+  @@index([orderId])
+}
+
+model Invoice {
+  id            String        @id @default(cuid())
+  number        Int           @unique @default(autoincrement())
+  userId        String
+  transactionId String        @unique
+  amount        Decimal       @db.Decimal(14, 4)
+  bonus         Decimal       @default(0) @db.Decimal(14, 4)
+  method        PaymentMethod
+  issuedAt      DateTime      @default(now())
+
+  user        User        @relation(fields: [userId], references: [id], onDelete: Restrict)
+  transaction Transaction @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+
+  @@index([userId])
+}
+
+// ─────────────────────────────── Integrations ───────────────────────────────
+
+model WebhookLog {
+  id          String        @id @default(cuid())
+  source      WebhookSource
+  providerId  String?
+  /// Idempotency key: gateway event id, or a hash of the provider payload
+  eventId     String
+  eventType   String?
+  payload     Json
+  ip          String?
+  processed   Boolean       @default(false)
+  error       String?
+  createdAt   DateTime      @default(now())
+  processedAt DateTime?
+
+  provider Provider? @relation(fields: [providerId], references: [id], onDelete: SetNull)
+
+  @@unique([source, eventId])
+  @@index([processed, createdAt])
+  @@index([providerId])
+}
+
+model Proxy {
+  id            String    @id @default(cuid())
+  label         String?
+  /// AES-256-GCM ciphertext of http(s)://user:pass@host:port
+  urlEncrypted  String
+  /// host:port only, safe to display
+  displayHost   String
+  isActive      Boolean   @default(true)
+  successCount  Int       @default(0)
+  failCount     Int       @default(0)
+  lastLatencyMs Int?
+  lastError     String?
+  lastUsedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([isActive, failCount])
+}
+
+// ─────────────────────────────── Support / Ops ───────────────────────────────
+
+model Ticket {
+  id        String       @id @default(cuid())
+  userId    String
+  subject   String
+  status    TicketStatus @default(OPEN)
+  orderId   String?
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  user     User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages TicketMessage[]
+
+  @@index([userId, updatedAt])
+  @@index([status, updatedAt])
+}
+
+model TicketMessage {
+  id        String   @id @default(cuid())
+  ticketId  String
+  authorId  String
+  body      String
+  isStaff   Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  ticket Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
+}
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+model Alert {
+  id         String     @id @default(cuid())
+  level      AlertLevel
+  type       String
+  message    String
+  /// Dedupe key: an unresolved alert with the same key is not re-created
+  dedupeKey  String?
+  meta       Json?
+  resolvedAt DateTime?
+  createdAt  DateTime   @default(now())
+
+  @@index([resolvedAt, createdAt])
+  @@index([dedupeKey])
+}
